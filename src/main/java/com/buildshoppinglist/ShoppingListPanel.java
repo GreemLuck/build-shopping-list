@@ -10,7 +10,9 @@ import java.awt.datatransfer.StringSelection;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.text.NumberFormat;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
@@ -116,7 +118,8 @@ class ShoppingListPanel extends PluginPanel
 		add(content, BorderLayout.NORTH);
 	}
 
-	void update(List<ListEntry> entries, List<MaterialRow> rows, long bankUpdated, boolean hideComplete)
+	void update(List<ListEntry> entries, List<MaterialRow> rows, Map<String, List<MaterialRow>> groups,
+		long bankUpdated, boolean hideComplete)
 	{
 		lastRows = rows;
 
@@ -133,14 +136,40 @@ class ShoppingListPanel extends PluginPanel
 
 		materialsPanel.removeAll();
 		int shown = 0;
-		for (MaterialRow row : rows)
+		if (groups == null)
 		{
-			if (hideComplete && row.getMissing() == 0)
+			for (MaterialRow row : rows)
 			{
-				continue;
+				if (!(hideComplete && row.getMissing() == 0))
+				{
+					materialsPanel.add(materialRow(row));
+					shown++;
+				}
 			}
-			materialsPanel.add(materialRow(row));
-			shown++;
+		}
+		else
+		{
+			for (Map.Entry<String, List<MaterialRow>> group : groups.entrySet())
+			{
+				List<MaterialRow> visible = new ArrayList<>();
+				for (MaterialRow row : group.getValue())
+				{
+					if (!(hideComplete && row.getMissing() == 0))
+					{
+						visible.add(row);
+					}
+				}
+				if (visible.isEmpty())
+				{
+					continue;
+				}
+				materialsPanel.add(groupHeader(group.getKey()));
+				for (MaterialRow row : visible)
+				{
+					materialsPanel.add(materialRow(row));
+					shown++;
+				}
+			}
 		}
 		if (!rows.isEmpty() && shown == 0)
 		{
@@ -226,7 +255,9 @@ class ShoppingListPanel extends PluginPanel
 
 		row.setToolTipText("<html>Needed: " + NUM.format(m.getNeeded())
 			+ "<br>Bank: " + NUM.format(m.getInBank())
-			+ "<br>Inventory: " + NUM.format(m.getInInventory()) + "</html>");
+			+ "<br>Inventory: " + NUM.format(m.getInInventory())
+			+ (m.getAllocated() >= 0 ? "<br>Counted for this build: " + NUM.format(m.getAllocated()) : "")
+			+ "</html>");
 
 		row.add(icon, BorderLayout.WEST);
 		row.add(name, BorderLayout.CENTER);
@@ -332,6 +363,15 @@ class ShoppingListPanel extends PluginPanel
 		l.setBorder(BorderFactory.createCompoundBorder(
 			BorderFactory.createMatteBorder(0, 0, 1, 0, ColorScheme.MEDIUM_GRAY_COLOR),
 			new EmptyBorder(0, 0, 3, 0)));
+		return l;
+	}
+
+	private static JLabel groupHeader(String text)
+	{
+		JLabel l = new JLabel("<html>" + escape(text) + "</html>");
+		l.setFont(FontManager.getRunescapeBoldFont());
+		l.setForeground(Color.WHITE);
+		l.setBorder(new EmptyBorder(6, 2, 1, 0));
 		return l;
 	}
 

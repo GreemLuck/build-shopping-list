@@ -3,6 +3,7 @@ package com.buildshoppinglist;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.google.inject.Provides;
+import java.awt.Rectangle;
 import java.awt.image.BufferedImage;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
@@ -27,6 +28,7 @@ import net.runelite.api.events.MenuOpened;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.widgets.Widget;
+import net.runelite.api.widgets.WidgetType;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
@@ -203,6 +205,17 @@ public class ShoppingListPlugin extends Plugin
 			return;
 		}
 
+		ListEntry facility = readFacilityRow(mouse);
+		if (facility != null)
+		{
+			client.getMenu().createMenuEntry(1)
+				.setOption(MENU_OPTION)
+				.setTarget(ColorUtil.wrapWithColorTag(facility.getRecipe(), JagexColors.MENU_TARGET))
+				.setType(MenuAction.RUNELITE)
+				.onClick(me -> addCustom(facility.getRecipe(), facility.getMaterials()));
+			return;
+		}
+
 		List<Widget> roots = new ArrayList<>();
 		if (config.anyInterface())
 		{
@@ -320,6 +333,168 @@ public class ShoppingListPlugin extends Plugin
 		}
 	}
 
+	/**
+	 * Boat Customisation draws each facility as a row: a background box (children of
+	 * FACILITY_CONTENT_BACKGROUND) behind a flat list of widgets in FACILITY_CONTENT_MAIN:
+	 * the name, description, and each required item as a 36x32 item icon with its quantity
+	 * as a separate text label on top. Read those directly, since the interface is the source
+	 * of truth (it lists items the wiki recipe data doesn't). Must run on the client thread.
+	 */
+	private ListEntry readFacilityRow(Point mouse)
+	{
+		Widget background = client.getWidget(InterfaceID.SailingCustomisation.FACILITY_CONTENT_BACKGROUND);
+		Widget main = client.getWidget(InterfaceID.SailingCustomisation.FACILITY_CONTENT_MAIN);
+		Widget viewport = client.getWidget(InterfaceID.SailingCustomisation.FACILITY_CONTENT);
+		if (background == null || main == null || main.isHidden() || background.getDynamicChildren() == null)
+		{
+			return null;
+		}
+		if (viewport != null && !viewport.getBounds().contains(mouse.getX(), mouse.getY()))
+		{
+			return null; // cursor is on the tabs, scrollbar, etc.
+		}
+
+		// The row is the smallest background box under the cursor.
+		Rectangle row = null;
+		for (Widget w : background.getDynamicChildren())
+		{
+			Rectangle b = w == null || w.isHidden() ? null : w.getBounds();
+			if (b != null && b.height > 0 && b.contains(mouse.getX(), mouse.getY())
+				&& (row == null || (long) b.width * b.height < (long) row.width * row.height))
+			{
+				row = b;
+			}
+		}
+		Widget[] children = main.getDynamicChildren();
+		if (row == null || children == null)
+		{
+			return null;
+		}
+
+		List<Widget> items = new ArrayList<>();
+		List<Widget> texts = new ArrayList<>();
+		for (Widget w : children)
+		{
+			Rectangle b = w == null || w.isHidden() ? null : w.getBounds();
+			if (b == null || !row.contains(b.getCenterX(), b.getCenterY()))
+			{
+				continue;
+			}
+			if (w.getItemId() > 0)
+			{
+				items.add(w);
+			}
+			else if (w.getType() == WidgetType.TEXT)
+			{
+				texts.add(w);
+			}
+		}
+
+		// Only count items in the box labelled "Materials". The separate box next to it holds
+		// an alternative (e.g. a facility bottle), not something the build needs.
+		Rectangle materialsBox = null;
+		for (Widget w : children)
+		{
+			Rectangle b = w == null || w.isHidden() ? null : w.getBounds();
+			if (b != null && row.contains(b.getCenterX(), b.getCenterY()) && w.getName() != null
+				&& "Materials".equalsIgnoreCase(Text.removeTags(w.getName()).trim()))
+			{
+				materialsBox = b;
+				break;
+			}
+		}
+
+		List<Recipe.Material> materials = new ArrayList<>();
+		for (Widget item : items)
+		{
+			Rectangle ib = item.getBounds();
+			if (materialsBox != null && !materialsBox.contains(ib.getCenterX(), ib.getCenterY()))
+			{
+				continue;
+			}
+			int id = itemManager.canonicalize(item.getItemId());
+			String itemName = itemManager.getItemComposition(id).getName();
+			if (itemName == null || itemName.isEmpty() || "null".equalsIgnoreCase(itemName))
+			{
+				continue;
+			}
+			materials.add(new Recipe.Material(itemName, quantityOf(item, texts)));
+			synchronized (this)
+			{
+				knownItemIds.putIfAbsent(RecipeDatabase.normalize(itemName), id);
+			}
+		}
+
+		String name = facilityName(row, texts, children);
+		if (materials.isEmpty() || name == null)
+		{
+			return null;
+		}
+		return new ListEntry(name, 1, materials);
+	}
+
+	/**
+	 * The quantity is a text label drawn over the item icon (the icon's own quantity is -1).
+	 */
+	private static int quantityOf(Widget item, List<Widget> texts)
+	{
+		if (item.getItemQuantity() > 1)
+		{
+			return item.getItemQuantity();
+		}
+		Rectangle ib = item.getBounds();
+		for (Widget t : texts)
+		{
+			if (ib.equals(t.getBounds()))
+			{
+				String digits = Text.removeTags(t.getText()).replaceAll("[^0-9]", "");
+				if (!digits.isEmpty() && digits.length() < 10)
+				{
+					return Math.max(1, Integer.parseInt(digits));
+				}
+			}
+		}
+		return 1;
+	}
+
+	/**
+	 * The name is the text at the top of the row. If that has scrolled out of view, fall back
+	 * to the name RuneLite attaches to the row's Build button.
+	 */
+	private static String facilityName(Rectangle row, List<Widget> texts, Widget[] all)
+	{
+		Widget top = null;
+		for (Widget t : texts)
+		{
+			String clean = Text.removeTags(t.getText()).trim();
+			Rectangle b = t.getBounds();
+			if (clean.isEmpty() || clean.matches("[0-9,.?\\s]+") || b.y > row.y + 20)
+			{
+				continue;
+			}
+			if (top == null || b.y < top.getBounds().y)
+			{
+				top = t;
+			}
+		}
+		if (top != null)
+		{
+			return Text.removeTags(top.getText()).trim();
+		}
+
+		for (Widget w : all)
+		{
+			Rectangle b = w == null ? null : w.getBounds();
+			String n = w == null || w.getName() == null ? null : Text.removeTags(w.getName()).trim();
+			if (b != null && row.contains(b.getCenterX(), b.getCenterY()) && w.getActions() != null
+				&& n != null && !n.isEmpty() && w.getItemId() <= 0 && !"Materials".equalsIgnoreCase(n))
+			{
+				return n;
+			}
+		}
+		return null;
+	}
+
 	private Recipe matchText(String text)
 	{
 		if (text == null || text.isEmpty())
@@ -429,6 +604,28 @@ public class ShoppingListPlugin extends Plugin
 		}
 	}
 
+	synchronized void addCustom(String name, List<Recipe.Material> materials)
+	{
+		ListEntry existing = entries.stream()
+			.filter(en -> en.getRecipe().equalsIgnoreCase(name))
+			.findFirst().orElse(null);
+		if (existing != null)
+		{
+			existing.setCount(existing.getCount() + 1);
+			existing.setMaterials(materials);
+		}
+		else
+		{
+			entries.add(new ListEntry(name, 1, materials));
+		}
+		saveEntries();
+		refresh();
+
+		String msg = "Added " + name + " to your build shopping list.";
+		clientThread.invokeLater(() ->
+			client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", msg, null));
+	}
+
 	synchronized void setCount(String recipeName, int count)
 	{
 		entries.removeIf(en -> en.getRecipe().equalsIgnoreCase(recipeName) && count <= 0);
@@ -477,7 +674,8 @@ public class ShoppingListPlugin extends Plugin
 			{
 				for (ListEntry en : saved)
 				{
-					if (en != null && en.getRecipe() != null && en.getCount() > 0 && recipes.find(en.getRecipe()) != null)
+					if (en != null && en.getRecipe() != null && en.getCount() > 0
+						&& (en.getMaterials() != null || recipes.find(en.getRecipe()) != null))
 					{
 						entries.add(en);
 					}
@@ -518,72 +716,109 @@ public class ShoppingListPlugin extends Plugin
 	// ------------------------------------------------------------ computing
 
 	/**
-	 * Rebuilds the aggregated material list and pushes it to the panel.
+	 * Rebuilds the material list (combined, and per build when grouping) and pushes it to the panel.
 	 */
 	void refresh()
 	{
-		final List<ListEntry> entriesCopy;
+		final List<ListEntry> entriesCopy = new ArrayList<>();
 		final List<MaterialRow> rows = new ArrayList<>();
+		// build name -> its rows; null when not grouping
+		final Map<String, List<MaterialRow>> groups = config.groupByBuild() ? new LinkedHashMap<>() : null;
 		final long bankUpdated;
 		synchronized (this)
 		{
-			entriesCopy = new ArrayList<>();
 			for (ListEntry en : entries)
 			{
-				entriesCopy.add(new ListEntry(en.getRecipe(), en.getCount()));
+				entriesCopy.add(new ListEntry(en.getRecipe(), en.getCount(), en.getMaterials()));
 			}
 			bankUpdated = bank.updatedAt;
+			boolean countInv = config.includeInventory();
 
-			// normalized material name -> [display name, needed]
 			Map<String, String> display = new LinkedHashMap<>();
 			Map<String, Integer> needed = new LinkedHashMap<>();
+			// what's left to hand out to builds, in list order, when grouping
+			Map<String, Integer> remaining = new HashMap<>();
+
 			for (ListEntry en : entries)
 			{
-				Recipe r = recipes.find(en.getRecipe());
-				if (r == null)
+				List<Recipe.Material> mats = materialsOf(en);
+				if (mats == null)
 				{
 					continue;
 				}
-				for (Recipe.Material m : r.getMaterials())
+				List<MaterialRow> groupRows = new ArrayList<>();
+				for (Recipe.Material m : mats)
 				{
 					String key = RecipeDatabase.normalize(m.getName());
+					int need = m.getQty() * en.getCount();
 					display.putIfAbsent(key, m.getName());
-					needed.merge(key, m.getQty() * en.getCount(), Integer::sum);
+					needed.merge(key, need, Integer::sum);
+
+					if (groups != null)
+					{
+						int inBank = lookup(bank.qty, key);
+						int inInv = countInv ? lookup(inventory, key) : 0;
+						int left = remaining.computeIfAbsent(key, k -> inBank + inInv);
+						int alloc = Math.min(left, need);
+						remaining.put(key, left - alloc);
+						groupRows.add(new MaterialRow(m.getName(), itemIdOf(key), need, inBank, inInv, alloc));
+					}
+				}
+				if (groups != null)
+				{
+					String title = en.getCount() > 1 ? en.getRecipe() + " x" + en.getCount() : en.getRecipe();
+					groupRows.sort(ShoppingListPlugin::missingFirst);
+					groups.put(title, groupRows);
 				}
 			}
 
-			boolean countInv = config.includeInventory();
 			for (Map.Entry<String, Integer> n : needed.entrySet())
 			{
 				String key = n.getKey();
 				int inBank = lookup(bank.qty, key);
 				int inInv = countInv ? lookup(inventory, key) : 0;
-				Integer id = knownItemIds.get(key);
-				if (id == null)
-				{
-					id = knownItemIds.get(RecipeDatabase.stripQualifier(key));
-				}
-				rows.add(new MaterialRow(display.get(key), id == null ? -1 : id, n.getValue(), inBank, inInv));
+				rows.add(new MaterialRow(display.get(key), itemIdOf(key), n.getValue(), inBank, inInv));
 			}
 		}
-
-		rows.sort((a, b) ->
-		{
-			boolean aDone = a.getMissing() == 0;
-			boolean bDone = b.getMissing() == 0;
-			if (aDone != bDone)
-			{
-				return aDone ? 1 : -1;
-			}
-			return a.getName().compareToIgnoreCase(b.getName());
-		});
+		rows.sort(ShoppingListPlugin::missingFirst);
 
 		final boolean hideComplete = config.hideComplete();
 		final ShoppingListPanel p = panel;
 		if (p != null)
 		{
-			SwingUtilities.invokeLater(() -> p.update(entriesCopy, rows, bankUpdated, hideComplete));
+			SwingUtilities.invokeLater(() -> p.update(entriesCopy, rows, groups, bankUpdated, hideComplete));
 		}
+	}
+
+	private List<Recipe.Material> materialsOf(ListEntry en)
+	{
+		if (en.getMaterials() != null)
+		{
+			return en.getMaterials();
+		}
+		Recipe r = recipes.find(en.getRecipe());
+		return r == null ? null : r.getMaterials();
+	}
+
+	private int itemIdOf(String key)
+	{
+		Integer id = knownItemIds.get(key);
+		if (id == null)
+		{
+			id = knownItemIds.get(RecipeDatabase.stripQualifier(key));
+		}
+		return id == null ? -1 : id;
+	}
+
+	private static int missingFirst(MaterialRow a, MaterialRow b)
+	{
+		boolean aDone = a.getMissing() == 0;
+		boolean bDone = b.getMissing() == 0;
+		if (aDone != bDone)
+		{
+			return aDone ? 1 : -1;
+		}
+		return a.getName().compareToIgnoreCase(b.getName());
 	}
 
 	private static int lookup(Map<String, Integer> map, String key)

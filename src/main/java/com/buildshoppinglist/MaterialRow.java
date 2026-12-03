@@ -1,11 +1,13 @@
 package com.buildshoppinglist;
 
+import lombok.AllArgsConstructor;
 import lombok.Value;
 
 /**
- * A single aggregated line of the shopping list.
+ * A single line of the shopping list.
  */
 @Value
+@AllArgsConstructor
 public class MaterialRow
 {
 	String name;
@@ -13,10 +15,20 @@ public class MaterialRow
 	int needed;
 	int inBank;
 	int inInventory;
+	/**
+	 * When grouped by build, how much of what you own is counted toward this build.
+	 * -1 means "not grouped": everything you own counts.
+	 */
+	int allocated;
+
+	public MaterialRow(String name, int itemId, int needed, int inBank, int inInventory)
+	{
+		this(name, itemId, needed, inBank, inInventory, -1);
+	}
 
 	public int getOwned()
 	{
-		return inBank + inInventory;
+		return allocated >= 0 ? allocated : inBank + inInventory;
 	}
 
 	public int getMissing()
